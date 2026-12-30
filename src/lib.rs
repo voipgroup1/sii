@@ -8,6 +8,7 @@ mod canvas;
 mod duck;
 pub mod gifdoc;
 mod input;
+mod mosaic;
 mod viewport;
 
 use std::cell::RefCell;
@@ -82,6 +83,13 @@ const MEMORY_BUDGET: usize = 768 * 1024 * 1024;
 
 // ------------------------------------------------------------------ 应用状态
 
+/// 界面模式。拼图要一整列设置项，塞进右栏会溢出，所以做成模式切换。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Edit,
+    Mosaic,
+}
+
 struct App {
     // GPU
     surface: wgpu::Surface<'static>,
@@ -112,6 +120,19 @@ struct App {
     // 视图
     zoom: f32,
     pan: [f32; 2],
+
+    // 拼图
+    mode: Mode,
+    mosaic_rows: u16,
+    mosaic_cols: u16,
+    mosaic_gap: f32,
+    mosaic_margin: f32,
+    mosaic_bg_white: bool,
+    mosaic_cover: bool,
+    /// JS 侧已选好的 GIF 张数，文件本身留在 JS 里
+    mosaic_count: usize,
+    /// 后台正在合成
+    mosaic_busy: bool,
 
     // 参数
     delay_cs: f32,
@@ -278,6 +299,15 @@ impl App {
             let audio_end_ms = self.audio_end_ms;
             let audio_playing = self.audio_playing;
             let audio_progress = audio::progress();
+            let mode = self.mode;
+            let mosaic_rows = self.mosaic_rows;
+            let mosaic_cols = self.mosaic_cols;
+            let mosaic_gap = self.mosaic_gap;
+            let mosaic_margin = self.mosaic_margin;
+            let mosaic_bg_white = self.mosaic_bg_white;
+            let mosaic_cover = self.mosaic_cover;
+            let mosaic_count = self.mosaic_count;
+            let mosaic_busy = self.mosaic_busy;
 
             Frame::new(ui_state, input, theme, &KeyboardNav)
                 .dt(dt)
@@ -306,6 +336,15 @@ impl App {
                             audio_end_ms,
                             audio_playing,
                             audio_progress,
+                            mode,
+                            mosaic_rows,
+                            mosaic_cols,
+                            mosaic_gap,
+                            mosaic_margin,
+                            mosaic_bg_white,
+                            mosaic_cover,
+                            mosaic_count,
+                            mosaic_busy,
                         },
                         &mut acts,
                     );
@@ -419,6 +458,61 @@ impl App {
     }
 
     fn apply_actions(&mut self, acts: Actions) {
+        // ---- 拼图 ----
+        if acts.toggle_mosaic {
+            self.mode = if self.mode == Mode::Mosaic {
+                Mode::Edit
+            } else {
+                Mode::Mosaic
+            };
+            self.status = match self.mode {
+                Mode::Mosaic => "拼图模式：选布局 → 多选 GIF → 生成".into(),
+                Mode::Edit => "回到编辑模式".into(),
+            };
+        }
+        if let Some((r, c)) = acts.mosaic_layout {
+            self.mosaic_rows = r;
+            self.mosaic_cols = c;
+            self.status = format!("布局 {}×{}（{} 格）", r, c, r as u32 * c as u32);
+        }
+        if acts.mosaic_pick {
+            js_call0("pickMosaic");
+        }
+        if acts.mosaic_clear {
+            self.mosaic_count = 0;
+            js_call0("clearMosaic");
+            self.status = "已清空待拼的 GIF".into();
+        }
+        if let Some(w) = acts.mosaic_bg_white {
+            self.mosaic_bg_white = w;
+        }
+        if let Some(c) = acts.mosaic_cover {
+            self.mosaic_cover = c;
+        }
+        if self.mode == Mode::Mosaic {
+            self.mosaic_gap = acts.mosaic_gap;
+            self.mosaic_margin = acts.mosaic_margin;
+        }
+        if acts.mosaic_build && !self.mosaic_busy {
+            if self.mosaic_count == 0 {
+                self.status = "先选几张 GIF 再生成".into();
+            } else {
+                self.mosaic_busy = true;
+                self.status = "拼图中：解码 → 合成 → 编码都在后台线程跑…".into();
+                let params = format!(
+                    "{{\"rows\":{},\"cols\":{},\"gap\":{},\"margin\":{},\"bgWhite\":{},\"cover\":{},\"speed\":{}}}",
+                    self.mosaic_rows,
+                    self.mosaic_cols,
+                    self.mosaic_gap.round() as i32,
+                    self.mosaic_margin.round() as i32,
+                    self.mosaic_bg_white,
+                    self.mosaic_cover,
+                    self.export_speed as i32
+                );
+                js_call_mosaic(&params);
+            }
+        }
+
         if acts.open {
             js_call0("openFile");
         }
@@ -745,6 +839,17 @@ struct Actions {
     export_speed: f32,
     op_duck_index: bool,
 
+    // ---- 拼图 ----
+    toggle_mosaic: bool,
+    mosaic_layout: Option<(u16, u16)>,
+    mosaic_pick: bool,
+    mosaic_clear: bool,
+    mosaic_build: bool,
+    mosaic_gap: f32,
+    mosaic_margin: f32,
+    mosaic_bg_white: Option<bool>,
+    mosaic_cover: Option<bool>,
+
     // ---- 音频 ----
     audio_pick: bool,
     audio_play: bool,
@@ -777,6 +882,16 @@ struct UiView<'a> {
     audio_end_ms: u32,
     audio_playing: bool,
     audio_progress: f32,
+
+    mode: Mode,
+    mosaic_rows: u16,
+    mosaic_cols: u16,
+    mosaic_gap: f32,
+    mosaic_margin: f32,
+    mosaic_bg_white: bool,
+    mosaic_cover: bool,
+    mosaic_count: usize,
+    mosaic_busy: bool,
 }
 
 /// 把局部光标挪到绝对坐标
@@ -804,12 +919,108 @@ fn accent_button(ui: &mut UiContext, label: &str, w: f32, h: f32) -> bool {
     clicked
 }
 
+/// 拼图模式的左栏。
+///
+/// 参数全在这里，右栏仍然是「文档 + 属性」，预览、缩放、导出跟编辑模式共用一条链路。
+fn build_mosaic_panel(ui: &mut UiContext, v: &UiView<'_>, a: &mut Actions) {
+    let lx = 12.0;
+    let mut ly = TOP_H + 16.0;
+    let full = LEFT_W - 24.0;
+    let half = (full - 8.0) * 0.5;
+
+    at(ui, lx, ly);
+    ui.text("拼图布局", Some(full));
+    ly += 24.0;
+
+    let mut layout_btn = |ui: &mut UiContext, x: f32, y: f32, label: &str, rows: u16, cols: u16| {
+        at(ui, x, y);
+        let selected = v.mosaic_rows == rows && v.mosaic_cols == cols;
+        let hit = if selected {
+            accent_button(ui, label, half, 30.0)
+        } else {
+            centered_button(ui, label, half, 30.0)
+        };
+        if hit {
+            a.mosaic_layout = Some((rows, cols));
+        }
+    };
+    layout_btn(ui, lx, ly, "左右 1×2", 1, 2);
+    layout_btn(ui, lx + half + 8.0, ly, "上下 2×1", 2, 1);
+    ly += 34.0;
+    layout_btn(ui, lx, ly, "四格 2×2", 2, 2);
+    layout_btn(ui, lx + half + 8.0, ly, "九格 3×3", 3, 3);
+    ly += 34.0;
+    layout_btn(ui, lx, ly, "十六格 4×4", 4, 4);
+    at(ui, lx + half + 8.0, ly + 7.0);
+    ui.text(&format!("已选 {} 张", v.mosaic_count), Some(half));
+    ly += 40.0;
+
+    at(ui, lx, ly);
+    ui.text(&format!("间距 {:.0} px", v.mosaic_gap), Some(full));
+    ly += 20.0;
+    at(ui, lx, ly);
+    a.mosaic_gap = ui.slider(11, v.mosaic_gap, 0.0, 64.0, Some(full));
+    ly += 28.0;
+
+    at(ui, lx, ly);
+    ui.text(&format!("边距 {:.0} px", v.mosaic_margin), Some(full));
+    ly += 20.0;
+    at(ui, lx, ly);
+    a.mosaic_margin = ui.slider(12, v.mosaic_margin, 0.0, 64.0, Some(full));
+    ly += 32.0;
+
+    at(ui, lx, ly);
+    let bg_label = if v.mosaic_bg_white { "背景 白" } else { "背景 黑" };
+    if centered_button(ui, bg_label, half, 30.0) {
+        a.mosaic_bg_white = Some(!v.mosaic_bg_white);
+    }
+    at(ui, lx + half + 8.0, ly);
+    let fit_label = if v.mosaic_cover { "裁满" } else { "留白" };
+    if centered_button(ui, fit_label, half, 30.0) {
+        a.mosaic_cover = Some(!v.mosaic_cover);
+    }
+    ly += 40.0;
+
+    at(ui, lx, ly);
+    if centered_button(ui, "选择 GIF…（多选）", full, 30.0) {
+        a.mosaic_pick = true;
+    }
+    ly += 36.0;
+    at(ui, lx, ly);
+    if centered_button(ui, "清空重选", full, 26.0) {
+        a.mosaic_clear = true;
+    }
+    ly += 38.0;
+
+    at(ui, lx, ly);
+    let build_label = if v.mosaic_busy { "拼图中…" } else { "生成拼图" };
+    if accent_button(ui, build_label, full, 34.0) && !v.mosaic_busy {
+        a.mosaic_build = true;
+    }
+    ly += 44.0;
+
+    at(ui, lx, ly);
+    ui.text("生成后会替换当前预览，可直接导出。", Some(full));
+}
+
 fn build_ui(ui: &mut UiContext, v: UiView<'_>, a: &mut Actions) {
     // ---------------- 顶栏 ----------------
     let mut x = 12.0;
     at(ui, x, 10.0);
     if centered_button(ui, "打开 GIF", 84.0, 32.0) {
         a.open = true;
+    }
+    x += 92.0;
+
+    at(ui, x, 10.0);
+    let mosaic_label = if v.mode == Mode::Mosaic { "退出拼图" } else { "拼图" };
+    let mosaic_clicked = if v.mode == Mode::Mosaic {
+        accent_button(ui, mosaic_label, 84.0, 32.0)
+    } else {
+        centered_button(ui, mosaic_label, 84.0, 32.0)
+    };
+    if mosaic_clicked {
+        a.toggle_mosaic = true;
     }
     x += 92.0;
 
@@ -868,40 +1079,44 @@ fn build_ui(ui: &mut UiContext, v: UiView<'_>, a: &mut Actions) {
     at(ui, 12.0, 44.0);
     ui.text(v.status, Some(v.vw - 24.0));
 
-    // ---------------- 左栏：编辑 ----------------
-    let lx = 12.0;
-    let mut ly = TOP_H + 16.0;
-    at(ui, lx, ly);
-    ui.text("编辑", Some(LEFT_W - 20.0));
-    ly += 24.0;
+    // ---------------- 左栏 ----------------
+    if v.mode == Mode::Mosaic {
+        build_mosaic_panel(ui, &v, a);
+    } else {
+        let lx = 12.0;
+        let mut ly = TOP_H + 16.0;
+        at(ui, lx, ly);
+        ui.text("编辑", Some(LEFT_W - 20.0));
+        ly += 24.0;
 
-    let btn = |ui: &mut UiContext, y: &mut f32, label: &str, flag: &mut bool| {
-        at(ui, lx, *y);
-        if centered_button(ui, label, LEFT_W - 24.0, 30.0) {
-            *flag = true;
-        }
-        *y += 36.0;
-    };
-    // 组与组之间画一条细分隔线，对应参考图里每段工具之间的间隔
-    let group_gap = |ui: &mut UiContext, y: &mut f32| {
-        *y += 3.0;
-        at(ui, lx + 4.0, *y);
-        ui.quad(LEFT_W - 32.0, 1.0, [1.0, 1.0, 1.0, 0.07]);
-        *y += 9.0;
-    };
+        let btn = |ui: &mut UiContext, y: &mut f32, label: &str, flag: &mut bool| {
+            at(ui, lx, *y);
+            if centered_button(ui, label, LEFT_W - 24.0, 30.0) {
+                *flag = true;
+            }
+            *y += 36.0;
+        };
+        // 组与组之间画一条细分隔线，对应参考图里每段工具之间的间隔
+        let group_gap = |ui: &mut UiContext, y: &mut f32| {
+            *y += 3.0;
+            at(ui, lx + 4.0, *y);
+            ui.quad(LEFT_W - 32.0, 1.0, [1.0, 1.0, 1.0, 0.07]);
+            *y += 9.0;
+        };
 
-    btn(ui, &mut ly, "复制帧", &mut a.op_duplicate);
-    btn(ui, &mut ly, "删除帧", &mut a.op_delete);
-    btn(ui, &mut ly, "上移", &mut a.op_up);
-    btn(ui, &mut ly, "下移", &mut a.op_down);
-    group_gap(ui, &mut ly);
-    btn(ui, &mut ly, "水平翻转", &mut a.op_flip_h);
-    btn(ui, &mut ly, "垂直翻转", &mut a.op_flip_v);
-    btn(ui, &mut ly, "反色", &mut a.op_invert);
-    group_gap(ui, &mut ly);
-    btn(ui, &mut ly, "缩放到 50%", &mut a.op_scale_half);
-    btn(ui, &mut ly, "缩放到 200%", &mut a.op_scale_double);
-    btn(ui, &mut ly, "抽帧到内存预算", &mut a.op_thin);
+        btn(ui, &mut ly, "复制帧", &mut a.op_duplicate);
+        btn(ui, &mut ly, "删除帧", &mut a.op_delete);
+        btn(ui, &mut ly, "上移", &mut a.op_up);
+        btn(ui, &mut ly, "下移", &mut a.op_down);
+        group_gap(ui, &mut ly);
+        btn(ui, &mut ly, "水平翻转", &mut a.op_flip_h);
+        btn(ui, &mut ly, "垂直翻转", &mut a.op_flip_v);
+        btn(ui, &mut ly, "反色", &mut a.op_invert);
+        group_gap(ui, &mut ly);
+        btn(ui, &mut ly, "缩放到 50%", &mut a.op_scale_half);
+        btn(ui, &mut ly, "缩放到 200%", &mut a.op_scale_double);
+        btn(ui, &mut ly, "抽帧到内存预算", &mut a.op_thin);
+    }
 
     // ---------------- 右栏：属性 ----------------
     let rx = v.vw - RIGHT_W + 12.0;
@@ -1185,6 +1400,17 @@ fn js_call_export(bytes: &[u8], speed: i32) {
     }
 }
 
+/// 拼图参数（JSON）交给 JS：文件在 JS 侧，wasm 这边只出布局。
+fn js_call_mosaic(params: &str) {
+    if let Some(ns) = js_ns() {
+        if let Ok(f) = js_sys::Reflect::get(&ns, &JsValue::from_str("buildMosaic")) {
+            if f.is_function() {
+                let _ = js_sys::Function::from(f).call1(&ns, &JsValue::from_str(params));
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 对外 API
 
 thread_local! {
@@ -1253,6 +1479,113 @@ pub fn load_gif(bytes: &[u8], name: String) -> Result<String, JsValue> {
     });
 
     Ok(summary)
+}
+
+/// JS 选完待拼的 GIF 后回调。只记张数 —— 文件留在 JS 侧，wasm 不去持有原始字节。
+#[wasm_bindgen]
+pub fn mosaic_picked(count: usize, names: String) {
+    APP.with(|a| {
+        if let Some(app) = a.borrow_mut().as_mut() {
+            app.mosaic_count = count;
+            app.mosaic_busy = false;
+            app.status = if count == 0 {
+                "没选文件".into()
+            } else {
+                let first = names.split('\n').next().unwrap_or("").to_string();
+                format!("已选 {count} 张（{}…），点「生成拼图」", shorten(&first, 18))
+            };
+        }
+    });
+}
+
+/// 后台线程拼好了：解码上屏，之后就是普通文档，编辑/导出全套可用。
+#[wasm_bindgen]
+pub fn mosaic_done(bytes: &[u8], name: String) -> Result<String, JsValue> {
+    let doc = gifdoc::decode(bytes).map_err(|e| JsValue::from_str(&e.0))?;
+    let summary = format!(
+        "拼图完成：{}×{} / {} 帧 / {:.2}s / {:.1} MB",
+        doc.width,
+        doc.height,
+        doc.frames.len(),
+        doc.total_ms() as f32 / 1000.0,
+        doc.memory_bytes() as f32 / (1024.0 * 1024.0)
+    );
+    APP.with(|a| {
+        if let Some(app) = a.borrow_mut().as_mut() {
+            app.doc = Some(doc);
+            app.gif_name = name;
+            app.frame_idx = 0;
+            app.playing = false;
+            app.play_acc = 0.0;
+            app.zoom = 1.0;
+            app.pan = [0.0, 0.0];
+            app.delay_cs = app
+                .doc
+                .as_ref()
+                .and_then(|d| d.frames.first())
+                .map(|f| f.delay_cs as f32)
+                .unwrap_or(10.0);
+            app.mosaic_busy = false;
+            app.mode = Mode::Edit;
+            app.mark_dirty();
+            app.status = summary.clone();
+        }
+    });
+    Ok(summary)
+}
+
+#[wasm_bindgen]
+pub fn mosaic_failed(msg: String) {
+    APP.with(|a| {
+        if let Some(app) = a.borrow_mut().as_mut() {
+            app.mosaic_busy = false;
+            app.status = format!("拼图失败：{msg}");
+        }
+    });
+}
+
+/// Worker 里跑：多份 GIF 字节 → 一张拼图 GIF。
+#[wasm_bindgen]
+pub fn mosaic_gif(
+    parts: js_sys::Array,
+    rows: u32,
+    cols: u32,
+    gap: u32,
+    margin: u32,
+    bg_white: bool,
+    cover: bool,
+    speed: i32,
+) -> Result<Vec<u8>, JsValue> {
+    let n = parts.length() as usize;
+    let mut sources: Vec<Doc> = Vec::with_capacity(n);
+    for i in 0..n {
+        let arr = parts
+            .get(i as u32)
+            .dyn_into::<js_sys::Uint8Array>()
+            .map_err(|_| JsValue::from_str("传进来的不是字节数组"))?;
+        let mut buf = vec![0u8; arr.length() as usize];
+        arr.copy_to(&mut buf);
+        let doc = gifdoc::decode(&buf)
+            .map_err(|e| JsValue::from_str(&format!("第 {} 张解码失败: {}", i + 1, e.0)))?;
+        sources.push(doc);
+    }
+    let layout = mosaic::Layout {
+        rows: rows as u16,
+        cols: cols as u16,
+        gap: gap as u16,
+        margin: margin as u16,
+        bg: if bg_white {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 0, 255]
+        },
+        fit: if cover {
+            mosaic::Fit::Cover
+        } else {
+            mosaic::Fit::Contain
+        },
+    };
+    mosaic::compose_gif(&sources, &layout, speed).map_err(|e| JsValue::from_str(&e))
 }
 
 /// JS 侧解码完音频后回调这里，参数是一段 JSON：`{"name": "...", "durationMs": 12345}`。
@@ -1564,6 +1897,15 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
         generation: 0,
         zoom: 1.0,
         pan: [0.0, 0.0],
+        mode: Mode::Edit,
+        mosaic_rows: 2,
+        mosaic_cols: 2,
+        mosaic_gap: 8.0,
+        mosaic_margin: 0.0,
+        mosaic_bg_white: true,
+        mosaic_cover: false,
+        mosaic_count: 0,
+        mosaic_busy: false,
         delay_cs: 10.0,
         bright: 1.0,
         contrast: 1.0,

@@ -9,7 +9,7 @@
 //  但导出这条路一个 draw call 都不需要，没必要去初始化 adapter。
 // =====================================================================
 
-import init, { encode_snapshot } from './pkg/sii.js';
+import init, { encode_snapshot, mosaic_gif } from './pkg/sii.js';
 
 // 整个 Worker 生命周期只实例化一次 wasm，后续导出复用。
 const ready = init().then(() => {
@@ -17,12 +17,27 @@ const ready = init().then(() => {
 });
 
 self.onmessage = async (e) => {
-  const { id, type, snapshot, speed } = e.data || {};
-  if (type !== 'encode') return;
+  const { id, type, snapshot, speed, parts, params } = e.data || {};
+  if (type !== 'encode' && type !== 'mosaic') return;
 
   try {
     await ready;
-    const bytes = encode_snapshot(snapshot, speed | 0);
+    let bytes;
+    if (type === 'encode') {
+      bytes = encode_snapshot(snapshot, speed | 0);
+    } else {
+      const p = params || {};
+      bytes = mosaic_gif(
+        parts,
+        (p.rows | 0) || 1,
+        (p.cols | 0) || 1,
+        p.gap | 0,
+        p.margin | 0,
+        !!p.bgWhite,
+        !!p.cover,
+        p.speed | 0
+      );
+    }
     // transfer 出去，避免把几 MB 的结果再拷一遍
     self.postMessage({ id, ok: true, bytes }, [bytes.buffer]);
   } catch (err) {

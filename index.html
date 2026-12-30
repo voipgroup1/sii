@@ -71,6 +71,7 @@
 
 <input id="sii-file" type="file" accept="image/gif,image/*" hidden>
 <input id="sii-audio" type="file" accept="audio/*" hidden>
+<input id="sii-mosaic" type="file" accept="image/gif" multiple hidden>
 
 <div id="drop">松手就打开</div>
 
@@ -99,6 +100,7 @@ const dropEl  = document.getElementById('drop');
 const emptyEl = document.getElementById('empty');
 const fileEl  = document.getElementById('sii-file');
 const audioEl = document.getElementById('sii-audio');
+const mosaicEl = document.getElementById('sii-mosaic');
 
 function setBoot(msg, isErr = false) {
   bootMsg.textContent = msg;
@@ -329,6 +331,17 @@ function encodeInWorker(snapshot, speed) {
   return p;
 }
 
+/// 拼图也走同一个 Worker：解码 N 份 GIF、合成、编码，全是 CPU 活。
+/// parts 是 Uint8Array 数组，transfer 过去之后主线程这边的 buffer 就空了，
+/// 所以 mosaicFiles 里只留 File 对象，每次生成重新读一遍。
+function mosaicInWorker(parts, params) {
+  const w = getExportWorker();
+  const id = ++exportSeq;
+  const p = new Promise((resolve, reject) => exportPending.set(id, { resolve, reject }));
+  w.postMessage({ id, type: 'mosaic', parts, params }, parts.map(b => b.buffer));
+  return p;
+}
+
 // ---------------------------------------------------------------- 音频
 //  和画面的同步靠一件事：播放期间以 AudioContext.currentTime 为唯一时间源。
 //  那是声卡的硬件时钟，和 performance.now() 之间会缓慢漂移（晶振误差，几十
@@ -454,6 +467,37 @@ window.__sii = {
 
   openFile() { fileEl.click(); },
 
+  // ---- 拼图 ----
+  // 文件留在 JS 侧：wasm 只记张数，真正解码发生在 Worker 里。
+  mosaicFiles: [],
+  pickMosaic() { mosaicEl.click(); },
+  clearMosaic() {
+    window.__sii.mosaicFiles = [];
+    wasmApi?.mosaic_picked(0, '');
+  },
+  /// wasm 把布局参数以 JSON 传进来；这里读文件、派给 Worker、拿结果回调 wasm。
+  async buildMosaic(paramsJson) {
+    const files = window.__sii.mosaicFiles || [];
+    if (!files.length) {
+      wasmApi?.mosaic_failed('还没选 GIF');
+      return;
+    }
+    let params = {};
+    try { params = JSON.parse(paramsJson) || {}; } catch {}
+    try {
+      const parts = await Promise.all(files.map(async f => new Uint8Array(await f.arrayBuffer())));
+      const bytes = await mosaicInWorker(parts, params);
+      const tag = `${params.rows || 1}x${params.cols || 1}`;
+      const name = `mosaic-${tag}.gif`;
+      current.name = name;
+      wasmApi.mosaic_done(bytes, name);
+      hideBoot();
+      emptyEl.classList.remove('on');
+    } catch (e) {
+      wasmApi?.mosaic_failed(String(e?.message ?? e));
+    }
+  },
+
   download(bytes) {
     const blob = new Blob([bytes], { type: 'image/gif' });
     const url = URL.createObjectURL(blob);
@@ -510,6 +554,18 @@ async function openGifFile(file) {
 fileEl.addEventListener('change', () => {
   openGifFile(fileEl.files?.[0]);
   fileEl.value = '';
+});
+
+mosaicEl.addEventListener('change', () => {
+  const picked = Array.from(mosaicEl.files || []);
+  mosaicEl.value = '';
+  if (!picked.length) return;
+  if (picked.length > 16) {
+    setBoot('最多 16 张，超出的先砍掉', true);
+    return;
+  }
+  window.__sii.mosaicFiles = picked;
+  wasmApi?.mosaic_picked(picked.length, picked.map(f => f.name).join('\n'));
 });
 
 let dragDepth = 0;
