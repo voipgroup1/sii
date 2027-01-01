@@ -489,9 +489,13 @@ impl App {
         if let Some(c) = acts.mosaic_cover {
             self.mosaic_cover = c;
         }
-        if self.mode == Mode::Mosaic {
-            self.mosaic_gap = acts.mosaic_gap;
-            self.mosaic_margin = acts.mosaic_margin;
+        // 只在面板真的画了滑块时写回。否则切模式那一帧 acts 还是默认值，
+        // 会把用户设好的间距/边距悄悄清成 0。
+        if let Some(g) = acts.mosaic_gap {
+            self.mosaic_gap = g;
+        }
+        if let Some(m) = acts.mosaic_margin {
+            self.mosaic_margin = m;
         }
         if acts.mosaic_build && !self.mosaic_busy {
             if self.mosaic_count == 0 {
@@ -845,8 +849,8 @@ struct Actions {
     mosaic_pick: bool,
     mosaic_clear: bool,
     mosaic_build: bool,
-    mosaic_gap: f32,
-    mosaic_margin: f32,
+    mosaic_gap: Option<f32>,
+    mosaic_margin: Option<f32>,
     mosaic_bg_white: Option<bool>,
     mosaic_cover: Option<bool>,
 
@@ -959,14 +963,14 @@ fn build_mosaic_panel(ui: &mut UiContext, v: &UiView<'_>, a: &mut Actions) {
     ui.text(&format!("间距 {:.0} px", v.mosaic_gap), Some(full));
     ly += 20.0;
     at(ui, lx, ly);
-    a.mosaic_gap = ui.slider(11, v.mosaic_gap, 0.0, 64.0, Some(full));
+    a.mosaic_gap = Some(ui.slider(11, v.mosaic_gap, 0.0, 64.0, Some(full)));
     ly += 28.0;
 
     at(ui, lx, ly);
     ui.text(&format!("边距 {:.0} px", v.mosaic_margin), Some(full));
     ly += 20.0;
     at(ui, lx, ly);
-    a.mosaic_margin = ui.slider(12, v.mosaic_margin, 0.0, 64.0, Some(full));
+    a.mosaic_margin = Some(ui.slider(12, v.mosaic_margin, 0.0, 64.0, Some(full)));
     ly += 32.0;
 
     at(ui, lx, ly);
